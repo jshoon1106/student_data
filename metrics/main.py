@@ -222,35 +222,49 @@ class DecoderRNN(nn.Module):
             
         return predictions, alphas
 
-    def generate_caption(self, features, vocab, max_len=20):
-        batch_size = features.size(0)
+    def generate_caption(self, features, vocab, max_len=20, beam_size=3):
+        k = beam_size
+        # (k, 49, 2048)로 확장
+        encoder_out = features.expand(k, -1, -1)
         h, c = self.init_hidden_state(features)
-        
-        captions = []
-        
-        word = torch.tensor([vocab.stoi["<SOS>"]]).to(DEVICE)
-        embeds = self.embedding(word) 
-        
-        for i in range(max_len):
-            attention_weighted_encoding, alpha = self.attention(features, h)
+        h, c = h.expand(k, -1), c.expand(k, -1)
+
+        # 시작 토큰 및 점수 초기화
+        seqs = torch.tensor([[vocab.stoi["<SOS>"]]] * k).to(DEVICE)
+        top_k_scores = torch.zeros(k, 1).to(DEVICE)
+        top_k_scores[1:] = -float('inf') # 첫 스텝에선 0번 빔만 유효
+
+        for _ in range(max_len):
+            embeddings = self.embedding(seqs[:, -1])
+            att_enc, _ = self.attention(encoder_out, h)
             gate = self.sigmoid(self.f_beta(h))
-            attention_weighted_encoding = gate * attention_weighted_encoding
             
-            lstm_input = torch.cat((embeds, attention_weighted_encoding), dim=1)
-            
+            lstm_input = torch.cat((embeddings, gate * att_enc), dim=1)
             h, c = self.lstm_cell(lstm_input, (h, c))
             
-            output = self.fc(h)
-            predicted_word_idx = output.argmax(1)
+            # (k, vocab) 확률 계산
+            log_probs = F.log_softmax(self.fc(h), dim=1)
+            scores = top_k_scores + log_probs
             
-            captions.append(predicted_word_idx.item())
-            
-            if vocab.itos[predicted_word_idx.item()] == "<EOS>":
-                break
+            # 빔 탐색 (첫 스텝은 0번 빔만 고려)
+            if seqs.size(1) == 1: scores = scores[0] 
+            else: scores = scores.view(-1)
                 
-            embeds = self.embedding(predicted_word_idx) 
+            top_k_scores, top_k_inds = scores.topk(k, 0, True, True)
             
-        return [vocab.itos[idx] for idx in captions]
+            # 인덱스 변환 및 시퀀스 업데이트
+            prev_inds = top_k_inds // len(vocab) if seqs.size(1) > 1 else torch.zeros(k, dtype=torch.long).to(DEVICE)
+            next_inds = top_k_inds % len(vocab)
+            
+            seqs = torch.cat([seqs[prev_inds], next_inds.unsqueeze(1)], dim=1)
+            h, c = h[prev_inds], c[prev_inds]
+            encoder_out = encoder_out[prev_inds]
+            top_k_scores = top_k_scores.unsqueeze(1)
+            
+            # 최적의 빔이 EOS로 끝나면 종료
+            if vocab.itos[seqs[0, -1].item()] == "<EOS>": break
+
+        return [vocab.itos[idx.item()] for idx in seqs[0] if vocab.itos[idx.item()] not in ["<SOS>", "<EOS>"]]
 
 class VLM(nn.Module):
     def __init__(self, encoder, decoder):
@@ -388,14 +402,16 @@ if __name__ == "__main__":
     optimizer = optim.Adam(filter(lambda p: p.requires_grad, model.parameters()), lr=LEARNING_RATE)
     
     # 4. 학습 시작
-    print("Starting Training...")
-    for epoch in range(EPOCHS):
-        loss = train_model(model, train_loader, criterion, optimizer, len(vocab))
-        print(f"Epoch [{epoch+1}/{EPOCHS}] Loss: {loss:.4f}")
-        
-        torch.save(model.state_dict(), MODEL_SAVE_PATH)
-        
-    print("Training Complete.")
+    if os.path.exists(MODEL_SAVE_PATH):
+        print(f"Loading pre-trained model from {MODEL_SAVE_PATH}...")
+        model.load_state_dict(torch.load(MODEL_SAVE_PATH, map_location=DEVICE))
+    else:
+        print("No saved model found! Starting Training...")
+        for epoch in range(EPOCHS):
+            loss = train_model(model, train_loader, criterion, optimizer, len(vocab))
+            print(f"Epoch [{epoch+1}/{EPOCHS}] Loss: {loss:.4f}")
+            torch.save(model.state_dict(), MODEL_SAVE_PATH)
+        print("Training Complete.")
     
     # 5. 추론 (캡션 생성)
     print("Generating Captions for Validation Set...")
