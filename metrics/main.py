@@ -222,7 +222,7 @@ class DecoderRNN(nn.Module):
             
         return predictions, alphas
 
-    def generate_caption(self, features, vocab, max_len=20, beam_size=3):
+    def generate_caption(self, features, vocab, max_len=30, beam_size=3, alpha=0.7):
         k = beam_size
         # (k, 49, 2048)로 확장
         encoder_out = features.expand(k, -1, -1)
@@ -230,11 +230,13 @@ class DecoderRNN(nn.Module):
         h, c = h.expand(k, -1), c.expand(k, -1)
 
         # 시작 토큰 및 점수 초기화
-        seqs = torch.tensor([[vocab.stoi["<SOS>"]]] * k).to(DEVICE)
+        seqs = torch.tensor([[vocab.stoi["<SOS>"]]] * k, dtype=torch.long).to(DEVICE)
         top_k_scores = torch.zeros(k, 1).to(DEVICE)
         top_k_scores[1:] = -float('inf') # 첫 스텝에선 0번 빔만 유효
+        # 완료된 문장을 저장할 리스트: (문장_리스트, 정규화된_점수)
+        complete_seqs = []
 
-        for _ in range(max_len):
+        for step in range(max_len):
             embeddings = self.embedding(seqs[:, -1])
             att_enc, _ = self.attention(encoder_out, h)
             gate = self.sigmoid(self.f_beta(h))
@@ -255,16 +257,43 @@ class DecoderRNN(nn.Module):
             # 인덱스 변환 및 시퀀스 업데이트
             prev_inds = top_k_inds // len(vocab) if seqs.size(1) > 1 else torch.zeros(k, dtype=torch.long).to(DEVICE)
             next_inds = top_k_inds % len(vocab)
+            # 점수 차원 맞춤
+            top_k_scores = top_k_scores.view(k, 1)
             
             seqs = torch.cat([seqs[prev_inds], next_inds.unsqueeze(1)], dim=1)
             h, c = h[prev_inds], c[prev_inds]
             encoder_out = encoder_out[prev_inds]
-            top_k_scores = top_k_scores.unsqueeze(1)
-            
-            # 최적의 빔이 EOS로 끝나면 종료
-            if vocab.itos[seqs[0, -1].item()] == "<EOS>": break
+            eos_idx = vocab.stoi["<EOS>"] # 각 빔을 검사하여 EOS면 저장하고 점수를 없앰
 
-        return [vocab.itos[idx.item()] for idx in seqs[0] if vocab.itos[idx.item()] not in ["<SOS>", "<EOS>"]]
+            for i in range(k):
+                if seqs[i, -1].item() == eos_idx:
+                    # 길이 패널티 적용하여 저장
+                    length = step + 1
+                    norm_score = top_k_scores[i].item() / (length ** alpha)
+                    
+                    # 문자열 변환 후 저장 (SOS, EOS 제외)
+                    sent_ids = seqs[i].tolist()
+                    sent = [vocab.itos[idx] for idx in sent_ids if vocab.itos[idx] not in ["<SOS>", "<EOS>"]]
+                    complete_seqs.append((sent, norm_score))
+                    
+                    # 해당 빔은 완료되었으므로 점수를 -inf로 만들어 자연 도태시킴
+                    top_k_scores[i] = -float('inf')
+
+            # 모든 빔이 완료(EOS)되어 점수가 -inf가 되면 종료
+            if (top_k_scores == -float('inf')).all():
+                break
+
+        # 완료된 문장이 없으면(max_len 도달) 현재 1등 반환
+        if not complete_seqs:
+            best_beam_idx = torch.argmax(top_k_scores).item()
+            length = seqs.size(1)
+            norm_score = top_k_scores[best_beam_idx].item() / (length ** alpha)
+            sent = [vocab.itos[idx.item()] for idx in seqs[best_beam_idx] if vocab.itos[idx.item()] not in ["<SOS>", "<EOS>"]]
+            complete_seqs.append((sent, norm_score))
+
+        # 점수가 가장 높은 문장 선택
+        complete_seqs.sort(key=lambda x: x[1], reverse=True)
+        return complete_seqs[0][0]
 
 class VLM(nn.Module):
     def __init__(self, encoder, decoder):
